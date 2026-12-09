@@ -1,0 +1,11 @@
+# Build workspace and cloned Mesa source
+workdir/
+
+# Built AdrenoTools archives and checksums
+dist/
+
+# Artifacts and temporary files
+*.zip
+*.so
+*.log
+*.tmp

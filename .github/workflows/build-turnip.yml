@@ -1,0 +1,88 @@
+name: Build Turnip (Adreno 740)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Override MESA_REF from mesa.env (commit SHA, tag, or branch)"
+        required: false
+        default: ""
+      build_tag:
+        description: "Optional tag suffix for package name and zip filename"
+        required: false
+        default: ""
+      create_release:
+        description: "Publish a GitHub Release with the built zip"
+        type: boolean
+        required: false
+        default: false
+  push:
+    paths:
+      - "mesa.env"
+      - "patches/**"
+      - "scripts/build_turnip.sh"
+      - ".github/workflows/build-turnip.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-turnip:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Mesa Android cross-build dependencies
+        run: |
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update
+          sudo apt-get build-dep mesa -y
+          sudo apt-get install -y meson ninja-build patchelf ccache python3-mako zip
+
+      - name: Configure ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-turnip-ccache-${{ hashFiles('mesa.env', 'patches/**') }}
+          restore-keys: |
+            ${{ runner.os }}-turnip-ccache-
+
+      - name: Build Turnip AdrenoTools package
+        env:
+          MESA_REF: ${{ github.event.inputs.mesa_ref || '' }}
+          BUILD_TAG: ${{ github.event.inputs.build_tag || '' }}
+        run: |
+          export CCACHE_DIR="$HOME/.ccache"
+          ccache -M 2G
+          bash ./scripts/build_turnip.sh
+          ccache -s
+
+      - name: Upload build outputs and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnip-a740-xendroid-${{ github.run_number }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            workdir/mesa/build-android-aarch64/meson-logs/meson-log.txt
+
+      - name: Resolve release metadata
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
+        id: release_meta
+        run: |
+          ZIP_FILE="$(ls dist/*.zip | head -n 1)"
+          ZIP_BASE="$(basename "$ZIP_FILE" .zip)"
+          echo "tag=${ZIP_BASE}-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "name=${ZIP_BASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.name }}
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt

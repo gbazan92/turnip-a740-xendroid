@@ -1,0 +1,2 @@
+# Ordered patch filenames (relative to patches/) applied on top of MESA_REF.
+# Leave empty for a clean upstream Mesa baseline build.
