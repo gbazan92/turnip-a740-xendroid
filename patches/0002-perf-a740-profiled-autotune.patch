@@ -1,0 +1,28 @@
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index ce8927f..3e2a698 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -94,7 +94,7 @@ enum class tu_autotune::algorithm : uint8_t {
+    PREFER_SYSMEM = 3, /* Always use SYSMEM unless we have strong evidence that GMEM is better. */
+    PREFER_GMEM = 4,   /* Always use GMEM unless we have strong evidence that SYSMEM is better. */
+ 
+-   DEFAULT = BANDWIDTH, /* Default algorithm, used if no other is specified. */
++   DEFAULT = PROFILED, /* Default algorithm, used if no other is specified. */
+ };
+ 
+ /* Modifier flags, these modify the behavior of the autotuner in a user-defined way. */
+@@ -1188,10 +1188,10 @@ struct tu_autotune::rp_history {
+                 * avoids performance hazards from switching to an extremely suboptimal mode even if done very rarely.
+                 * Note: Due to the potentially huge negative impact of a bad lock, this is a very conservative check.
+                 */
+-               constexpr uint32_t MIN_LOCK_DURATION_COUNT = 15;
+-               constexpr uint64_t MIN_LOCK_THRESHOLD = GPU_TICKS_PER_US * 1'000; /* 1ms */
+-               constexpr uint32_t LOCK_PERCENT_DIFF = 30;
+-               constexpr uint64_t LOCK_TIME_WINDOW_NS = 30'000'000'000; /* 30s */
++               constexpr uint32_t MIN_LOCK_DURATION_COUNT = 8;
++               constexpr uint64_t MIN_LOCK_THRESHOLD = GPU_TICKS_PER_US * 300; /* 300us */
++               constexpr uint32_t LOCK_PERCENT_DIFF = 15;
++               constexpr uint64_t LOCK_TIME_WINDOW_NS = 5'000'000'000; /* 5s */
+ 
+                uint64_t now = os_time_get_nano();
+                bool current_sysmem_winning = avg_sysmem < avg_gmem;
