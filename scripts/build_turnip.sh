@@ -113,7 +113,7 @@ cpu = 'armv8'
 endian = 'little'
 EOF
 
-echo "[4/5] Building Turnip Vulkan driver (freedreno, kgsl, LTO)..."
+echo "[4/5] Building Turnip Vulkan driver (freedreno, kgsl)..."
 meson setup "$BUILD_DIR" "$MESA_DIR" \
   --cross-file "$CROSS_FILE" \
   -Dbuildtype=release \
@@ -124,7 +124,7 @@ meson setup "$BUILD_DIR" "$MESA_DIR" \
   -Dvulkan-drivers=freedreno \
   -Dvulkan-beta=true \
   -Dfreedreno-kmds=kgsl \
-  -Db_lto=true \
+  -Db_lto=false \
   -Degl=disabled
 
 ninja -C "$BUILD_DIR"
