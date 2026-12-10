@@ -41,10 +41,10 @@ index dcd675a..4b8cdf1 100644
  static int
 diff --git a/src/freedreno/vulkan/tu_perf_sampler.cc b/src/freedreno/vulkan/tu_perf_sampler.cc
 new file mode 100644
-index 0000000..a3dc5b4
+index 0000000..c671642
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_perf_sampler.cc
-@@ -0,0 +1,648 @@
+@@ -0,0 +1,668 @@
 +/*
 + * Copyright © 2026 turnip-a740-xendroid contributors
 + * SPDX-License-Identifier: MIT
@@ -82,6 +82,8 @@ index 0000000..a3dc5b4
 +
 +constexpr const char *kDefaultPerfLogPath =
 +   "/sdcard/Android/data/xendroid.compose.fork/files/compose/tu_perf.log";
++constexpr const char *kDefaultTriggerPath =
++   "/sdcard/Android/data/xendroid.compose.fork/files/compose/tu_perf.enable";
 +constexpr int kDefaultPeriodMs = 200;
 +constexpr int kMinPeriodMs = 50;
 +constexpr int kMaxPeriodMs = 5000;
@@ -307,7 +309,25 @@ index 0000000..a3dc5b4
 +{
 +   SamplerConfig cfg = {SamplerMode::Disabled, kDefaultPeriodMs, kDefaultPerfLogPath};
 +   const char *mode_env = std::getenv("TU_PERF_SAMPLER");
-+   if (!mode_env || mode_env[0] == '\0' || std::strcmp(mode_env, "0") == 0)
++   char file_buf[32] = {};
++   bool from_trigger = false;
++
++   if (!mode_env || mode_env[0] == '\0') {
++      FILE *tfp = std::fopen(kDefaultTriggerPath, "r");
++      if (!tfp)
++         return cfg;
++      size_t n = std::fread(file_buf, 1, sizeof(file_buf) - 1, tfp);
++      std::fclose(tfp);
++      file_buf[n] = '\0';
++      while (n > 0 && (file_buf[n - 1] == '\r' || file_buf[n - 1] == '\n' ||
++                       file_buf[n - 1] == ' ' || file_buf[n - 1] == '\t')) {
++         file_buf[--n] = '\0';
++      }
++      mode_env = file_buf;
++      from_trigger = true;
++   }
++
++   if (std::strcmp(mode_env, "0") == 0 || (!from_trigger && mode_env[0] == '\0'))
 +      return cfg;
 +
 +   cfg.mode = (std::strcmp(mode_env, "tp") == 0 || std::strcmp(mode_env, "TP") == 0)
