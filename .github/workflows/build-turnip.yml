@@ -38,7 +38,13 @@ jobs:
           sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update
           sudo apt-get build-dep mesa -y
-          sudo apt-get install -y meson ninja-build patchelf ccache python3-mako zip
+          sudo apt-get remove -y meson || true
+          sudo apt-get install -y ninja-build patchelf ccache python3-pip python3-mako python3-yaml zip
+          python3 -m pip install --break-system-packages --upgrade 'meson>=1.7.0' mako pyyaml packaging
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          which meson
+          meson --version
 
       - name: Configure ccache
         uses: actions/cache@v4
