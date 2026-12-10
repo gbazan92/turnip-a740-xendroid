@@ -1,2 +1,3 @@
 # Ordered patch filenames (relative to patches/) applied on top of MESA_REF.
 # Leave empty for a clean upstream Mesa baseline build.
+0001-diag-a7xx-perf-sampler.patch

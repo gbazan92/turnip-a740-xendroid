@@ -1,0 +1,729 @@
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index 2b5eafe..22109bb 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -129,7 +129,7 @@ endif
+ 
+ if freedreno_kmds.contains('kgsl')
+   tu_flags += '-DTU_HAS_KGSL'
+-  libtu_files += files('tu_knl_kgsl.cc')
++  libtu_files += files('tu_knl_kgsl.cc', 'tu_perf_sampler.cc')
+ endif
+ 
+ if freedreno_kmds.contains('msm')
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index dcd675a..4b8cdf1 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -30,6 +30,7 @@
+ #include "tu_knl.h"
+ #include "tu_queue.h"
+ #include "tu_rmv.h"
++#include "tu_perf_sampler.h"
+ 
+ /* ION_HEAP(ION_SYSTEM_HEAP_ID) */
+ #define KGSL_ION_SYSTEM_HEAP_MASK (1u << 25)
+@@ -1927,13 +1928,14 @@ static VkResult
+ kgsl_device_init(struct tu_device *dev)
+ {
+    dev->fd = dev->physical_device->local_fd;
++   tu_perf_sampler_start(dev->fd);
+    return VK_SUCCESS;
+ }
+ 
+ static void
+ kgsl_device_finish(struct tu_device *dev)
+ {
+-   /* No-op */
++   tu_perf_sampler_stop();
+ }
+ 
+ static int
+diff --git a/src/freedreno/vulkan/tu_perf_sampler.cc b/src/freedreno/vulkan/tu_perf_sampler.cc
+new file mode 100644
+index 0000000..a3dc5b4
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_perf_sampler.cc
+@@ -0,0 +1,648 @@
++/*
++ * Copyright © 2026 turnip-a740-xendroid contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "tu_perf_sampler.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <cinttypes>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <new>
++#include <pthread.h>
++#include <string>
++#include <sys/ioctl.h>
++#include <time.h>
++#include <unistd.h>
++#include <vector>
++
++#ifndef __user
++#define __user
++#endif
++#include "msm_kgsl.h"
++
++#undef MESA_LOG_TAG
++#define MESA_LOG_TAG "TU"
++#include "util/log.h"
++
++namespace {
++
++constexpr const char *kDefaultPerfLogPath =
++   "/sdcard/Android/data/xendroid.compose.fork/files/compose/tu_perf.log";
++constexpr int kDefaultPeriodMs = 200;
++constexpr int kMinPeriodMs = 50;
++constexpr int kMaxPeriodMs = 5000;
++constexpr uint64_t kWindowNs = 1000000000ULL;
++
++enum class SamplerMode {
++   Disabled,
++   Triage,
++   DeepTp,
++};
++
++struct CounterSpec {
++   const char *name;
++   unsigned int groupid;
++   unsigned int countable;
++};
++
++struct ActiveCounter {
++   const char *name;
++   unsigned int groupid;
++   unsigned int countable;
++   uint64_t prev_value;
++   uint64_t window_total;
++   uint64_t session_total;
++};
++
++struct SamplerConfig {
++   SamplerMode mode;
++   int period_ms;
++   std::string file_path;
++};
++
++struct ThreadStartArgs {
++   int kgsl_fd;
++   SamplerConfig cfg;
++};
++
++struct SamplerState {
++   std::mutex lock;
++   int ref_count = 0;
++   bool thread_running = false;
++   std::atomic<bool> stop_requested{false};
++   pthread_t thread{};
++};
++
++SamplerState g_state;
++
++/*
++ * Priority-ordered Adreno 7xx (a7xx) KGSL hardware counters from
++ * src/freedreno/registers/adreno/a7xx_perfcntrs.xml.
++ */
++constexpr CounterSpec kTriageCounters[] = {
++   /* CP */
++   {"CP_ALWAYS_COUNT", KGSL_PERFCOUNTER_GROUP_CP, 0},
++   {"CP_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_CP, 2},
++   {"CP_SQE_SYNC_STALL", KGSL_PERFCOUNTER_GROUP_CP, 23},
++   {"CP_SQE_PM4_WFI_STALL", KGSL_PERFCOUNTER_GROUP_CP, 24},
++   {"CP_SQE_SYS_WFI_STALL", KGSL_PERFCOUNTER_GROUP_CP, 25},
++
++   /* PC */
++   {"PC_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_PC, 0},
++   {"PC_3D_DRAWCALLS", KGSL_PERFCOUNTER_GROUP_PC, 28},
++   {"PC_2D_DRAWCALLS", KGSL_PERFCOUNTER_GROUP_PC, 29},
++   {"PC_IA_VERTICES", KGSL_PERFCOUNTER_GROUP_PC, 20},
++   {"PC_IA_PRIMITIVES", KGSL_PERFCOUNTER_GROUP_PC, 21},
++
++   /* HLSQ */
++   {"HLSQ_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_HLSQ, 0},
++   {"HLSQ_STALL_CYCLES_SP_STATE", KGSL_PERFCOUNTER_GROUP_HLSQ, 2},
++   {"HLSQ_STALL_CYCLES_SP_FS_STAGE", KGSL_PERFCOUNTER_GROUP_HLSQ, 3},
++   {"HLSQ_FS_STALL_CYCLES", KGSL_PERFCOUNTER_GROUP_HLSQ, 22},
++
++   /* SP (shader core bottleneck triage ordered first) */
++   {"SP_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_SP, 0},
++   {"SP_ALU_WORKING_CYCLES", KGSL_PERFCOUNTER_GROUP_SP, 1},
++   {"SP_EFU_WORKING_CYCLES", KGSL_PERFCOUNTER_GROUP_SP, 2},
++   {"SP_STALL_CYCLES_TP", KGSL_PERFCOUNTER_GROUP_SP, 4},
++   {"SP_STALL_CYCLES_UCHE", KGSL_PERFCOUNTER_GROUP_SP, 5},
++   {"SP_STALL_CYCLES_RB", KGSL_PERFCOUNTER_GROUP_SP, 6},
++   {"SP_NON_EXECUTION_CYCLES", KGSL_PERFCOUNTER_GROUP_SP, 7},
++   {"SP_STARVE_CYCLES_HLSQ", KGSL_PERFCOUNTER_GROUP_SP, 69},
++   {"SP_FS_INSTRUCTIONS", KGSL_PERFCOUNTER_GROUP_SP, 44},
++   {"SP_VS_INSTRUCTIONS", KGSL_PERFCOUNTER_GROUP_SP, 43},
++   {"SP_FS_STAGE_FULL_ALU_INSTRUCTIONS", KGSL_PERFCOUNTER_GROUP_SP, 40},
++   {"SP_FS_STAGE_HALF_ALU_INSTRUCTIONS", KGSL_PERFCOUNTER_GROUP_SP, 41},
++   {"SP_FS_STAGE_TEX_INSTRUCTIONS", KGSL_PERFCOUNTER_GROUP_SP, 37},
++   {"SP_FS_STAGE_EFU_INSTRUCTIONS", KGSL_PERFCOUNTER_GROUP_SP, 39},
++   {"SP_WORKING_EU_FS_STAGE", KGSL_PERFCOUNTER_GROUP_SP, 73},
++   {"SP_ANY_EU_WORKING_FS_STAGE", KGSL_PERFCOUNTER_GROUP_SP, 74},
++   {"SP_FS_STAGE_1X_WAVES", KGSL_PERFCOUNTER_GROUP_SP, 97},
++   {"SP_FS_STAGE_2X_WAVES", KGSL_PERFCOUNTER_GROUP_SP, 98},
++   {"SP_LM_LOAD_INSTRUCTIONS", KGSL_PERFCOUNTER_GROUP_SP, 27},
++   {"SP_LM_STORE_INSTRUCTIONS", KGSL_PERFCOUNTER_GROUP_SP, 28},
++
++   /* TP (triage set: 8 slots) */
++   {"TP_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_TP, 0},
++   {"TP_STALL_CYCLES_UCHE", KGSL_PERFCOUNTER_GROUP_TP, 1},
++   {"TP_L1_CACHELINE_REQUESTS", KGSL_PERFCOUNTER_GROUP_TP, 6},
++   {"TP_L1_CACHELINE_MISSES", KGSL_PERFCOUNTER_GROUP_TP, 7},
++   {"TP_OUTPUT_PIXELS", KGSL_PERFCOUNTER_GROUP_TP, 10},
++   {"TP_2D_OUTPUT_PIXELS", KGSL_PERFCOUNTER_GROUP_TP, 33},
++   {"TP_STARVE_CYCLES_SP", KGSL_PERFCOUNTER_GROUP_TP, 54},
++   {"TP_LATENCY_FIFO_FULL", KGSL_PERFCOUNTER_GROUP_TP, 60},
++
++   /* RB */
++   {"RB_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_RB, 0},
++   {"RB_STALL_CYCLES_CCU", KGSL_PERFCOUNTER_GROUP_RB, 44},
++   {"RB_STALL_CYCLES_HLSQ", KGSL_PERFCOUNTER_GROUP_RB, 1},
++   {"RB_STARVE_CYCLES_SP", KGSL_PERFCOUNTER_GROUP_RB, 5},
++   {"RB_TOTAL_PASS", KGSL_PERFCOUNTER_GROUP_RB, 16},
++   {"RB_Z_PASS", KGSL_PERFCOUNTER_GROUP_RB, 17},
++   {"RB_Z_FAIL", KGSL_PERFCOUNTER_GROUP_RB, 18},
++   {"RB_2D_ALIVE_CYCLES", KGSL_PERFCOUNTER_GROUP_RB, 23},
++
++   /* CCU */
++   {"CCU_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_CCU, 0},
++   {"CCU_DEPTH_BLOCKS", KGSL_PERFCOUNTER_GROUP_CCU, 3},
++   {"CCU_COLOR_BLOCKS", KGSL_PERFCOUNTER_GROUP_CCU, 4},
++   {"CCU_GMEM_READ", KGSL_PERFCOUNTER_GROUP_CCU, 8},
++   {"CCU_GMEM_WRITE", KGSL_PERFCOUNTER_GROUP_CCU, 9},
++
++   /* UCHE */
++   {"UCHE_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_UCHE, 0},
++   {"UCHE_STALL_CYCLES_ARBITER", KGSL_PERFCOUNTER_GROUP_UCHE, 1},
++   {"UCHE_VBIF_READ_BEATS_TP", KGSL_PERFCOUNTER_GROUP_UCHE, 4},
++   {"UCHE_VBIF_READ_BEATS_SP", KGSL_PERFCOUNTER_GROUP_UCHE, 8},
++   {"UCHE_VBIF_READ_BEATS_CH0", KGSL_PERFCOUNTER_GROUP_UCHE, 27},
++   {"UCHE_READ_REQUESTS_TP_UBWC", KGSL_PERFCOUNTER_GROUP_UCHE, 43},
++   {"UCHE_READ_REQUESTS_TP_NONUBWC", KGSL_PERFCOUNTER_GROUP_UCHE, 44},
++   {"UCHE_VBIF_WRITE_BEATS_CH0", KGSL_PERFCOUNTER_GROUP_UCHE, 52},
++
++   /* LRZ */
++   {"LRZ_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_LRZ, 0},
++   {"LRZ_PRIM_KILLED_BY_LRZ", KGSL_PERFCOUNTER_GROUP_LRZ, 12},
++   {"LRZ_TOTAL_PIXEL", KGSL_PERFCOUNTER_GROUP_LRZ, 17},
++   {"LRZ_VISIBLE_PIXEL_AFTER_LRZ", KGSL_PERFCOUNTER_GROUP_LRZ, 18},
++};
++
++constexpr CounterSpec kDeepTpCounters[] = {
++   /* Core clock + SP context */
++   {"CP_ALWAYS_COUNT", KGSL_PERFCOUNTER_GROUP_CP, 0},
++   {"SP_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_SP, 0},
++   {"SP_ALU_WORKING_CYCLES", KGSL_PERFCOUNTER_GROUP_SP, 1},
++   {"SP_STALL_CYCLES_TP", KGSL_PERFCOUNTER_GROUP_SP, 4},
++   {"SP_STALL_CYCLES_UCHE", KGSL_PERFCOUNTER_GROUP_SP, 5},
++
++   /* TP deep set (12 slots max on Adreno 740) */
++   {"TP_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_TP, 0},
++   {"TP_STALL_CYCLES_UCHE", KGSL_PERFCOUNTER_GROUP_TP, 1},
++   {"TP_LATENCY_CYCLES", KGSL_PERFCOUNTER_GROUP_TP, 2},
++   {"TP_LATENCY_TRANS", KGSL_PERFCOUNTER_GROUP_TP, 3},
++   {"TP_L1_CACHELINE_REQUESTS", KGSL_PERFCOUNTER_GROUP_TP, 6},
++   {"TP_L1_CACHELINE_MISSES", KGSL_PERFCOUNTER_GROUP_TP, 7},
++   {"TP_OUTPUT_PIXELS_POINT", KGSL_PERFCOUNTER_GROUP_TP, 25},
++   {"TP_OUTPUT_PIXELS_BILINEAR", KGSL_PERFCOUNTER_GROUP_TP, 26},
++   {"TP_OUTPUT_PIXELS_MIP", KGSL_PERFCOUNTER_GROUP_TP, 27},
++   {"TP_OUTPUT_PIXELS_ANISO", KGSL_PERFCOUNTER_GROUP_TP, 28},
++   {"TP_L1_5_MISS_LATENCY_CYCLES", KGSL_PERFCOUNTER_GROUP_TP, 45},
++   {"TP_L1_5_MISS_LATENCY_TRANS", KGSL_PERFCOUNTER_GROUP_TP, 46},
++
++   /* UCHE memory correlation */
++   {"UCHE_BUSY_CYCLES", KGSL_PERFCOUNTER_GROUP_UCHE, 0},
++   {"UCHE_STALL_CYCLES_ARBITER", KGSL_PERFCOUNTER_GROUP_UCHE, 1},
++   {"UCHE_VBIF_READ_BEATS_TP", KGSL_PERFCOUNTER_GROUP_UCHE, 4},
++   {"UCHE_VBIF_READ_BEATS_CH0", KGSL_PERFCOUNTER_GROUP_UCHE, 27},
++   {"UCHE_READ_REQUESTS_TP_UBWC", KGSL_PERFCOUNTER_GROUP_UCHE, 43},
++   {"UCHE_READ_REQUESTS_TP_NONUBWC", KGSL_PERFCOUNTER_GROUP_UCHE, 44},
++   {"UCHE_VBIF_WRITE_BEATS_CH0", KGSL_PERFCOUNTER_GROUP_UCHE, 52},
++};
++
++struct GroupLabel {
++   unsigned int groupid;
++   const char *name;
++};
++
++constexpr GroupLabel kQueriedGroups[] = {
++   {KGSL_PERFCOUNTER_GROUP_CP, "CP"},
++   {KGSL_PERFCOUNTER_GROUP_PC, "PC"},
++   {KGSL_PERFCOUNTER_GROUP_HLSQ, "HLSQ"},
++   {KGSL_PERFCOUNTER_GROUP_SP, "SP"},
++   {KGSL_PERFCOUNTER_GROUP_TP, "TP"},
++   {KGSL_PERFCOUNTER_GROUP_RB, "RB"},
++   {KGSL_PERFCOUNTER_GROUP_CCU, "CCU"},
++   {KGSL_PERFCOUNTER_GROUP_UCHE, "UCHE"},
++   {KGSL_PERFCOUNTER_GROUP_LRZ, "LRZ"},
++};
++
++int
++sampler_ioctl(int fd, unsigned long request, void *arg)
++{
++   int ret;
++   do {
++      ret = ioctl(fd, request, arg);
++   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++   return ret;
++}
++
++uint64_t
++monotonic_ns(void)
++{
++   struct timespec ts = {};
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
++          static_cast<uint64_t>(ts.tv_nsec);
++}
++
++void
++sleep_interruptible_ms(int total_ms)
++{
++   int remaining = total_ms;
++   while (remaining > 0 && !g_state.stop_requested.load(std::memory_order_acquire)) {
++      int chunk = std::min(remaining, 50);
++      struct timespec req = {};
++      req.tv_sec = chunk / 1000;
++      req.tv_nsec = static_cast<long>(chunk % 1000) * 1000000L;
++      nanosleep(&req, nullptr);
++      remaining -= chunk;
++   }
++}
++
++SamplerConfig
++read_env_config(void)
++{
++   SamplerConfig cfg = {SamplerMode::Disabled, kDefaultPeriodMs, kDefaultPerfLogPath};
++   const char *mode_env = std::getenv("TU_PERF_SAMPLER");
++   if (!mode_env || mode_env[0] == '\0' || std::strcmp(mode_env, "0") == 0)
++      return cfg;
++
++   cfg.mode = (std::strcmp(mode_env, "tp") == 0 || std::strcmp(mode_env, "TP") == 0)
++                 ? SamplerMode::DeepTp
++                 : SamplerMode::Triage;
++
++   const char *period_env = std::getenv("TU_PERF_SAMPLER_PERIOD_MS");
++   if (period_env && period_env[0] != '\0') {
++      char *end = nullptr;
++      long parsed = std::strtol(period_env, &end, 10);
++      if (end != period_env && *end == '\0') {
++         cfg.period_ms = static_cast<int>(
++            std::clamp<long>(parsed, kMinPeriodMs, kMaxPeriodMs));
++      }
++   }
++
++   const char *file_env = std::getenv("TU_PERF_SAMPLER_FILE");
++   if (file_env && file_env[0] != '\0')
++      cfg.file_path = file_env;
++
++   return cfg;
++}
++
++__attribute__((format(printf, 2, 3))) void
++log_line(FILE *fp, const char *fmt, ...)
++{
++   char buf[1024];
++   va_list ap;
++   va_start(ap, fmt);
++   std::vsnprintf(buf, sizeof(buf), fmt, ap);
++   va_end(ap);
++
++   mesa_logi("%s", buf);
++   if (fp)
++      std::fprintf(fp, "%s\n", buf);
++}
++
++void
++log_group_limits(int fd, FILE *fp)
++{
++   for (const auto &g : kQueriedGroups) {
++      struct kgsl_perfcounter_query query = {};
++      query.groupid = g.groupid;
++      if (sampler_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_QUERY, &query) == 0) {
++         log_line(fp, "[tu_perf] group %-4s (0x%02x) max_counters=%u active=%u",
++                  g.name, g.groupid, query.max_counters, query.count);
++      } else {
++         log_line(fp, "[tu_perf] group %-4s (0x%02x) query failed: errno=%d (%s)",
++                  g.name, g.groupid, errno, std::strerror(errno));
++      }
++   }
++}
++
++void
++reserve_counters(int fd, SamplerMode mode, FILE *fp,
++                 std::vector<ActiveCounter> &out, size_t *requested_count)
++{
++   const CounterSpec *specs =
++      (mode == SamplerMode::DeepTp) ? kDeepTpCounters : kTriageCounters;
++   size_t count = (mode == SamplerMode::DeepTp)
++                     ? (sizeof(kDeepTpCounters) / sizeof(kDeepTpCounters[0]))
++                     : (sizeof(kTriageCounters) / sizeof(kTriageCounters[0]));
++   *requested_count = count;
++   out.reserve(count);
++
++   for (size_t i = 0; i < count; ++i) {
++      struct kgsl_perfcounter_get req = {};
++      req.groupid = specs[i].groupid;
++      req.countable = specs[i].countable;
++      if (sampler_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_GET, &req) == 0) {
++         ActiveCounter ac = {
++            specs[i].name,
++            specs[i].groupid,
++            specs[i].countable,
++            0,
++            0,
++            0,
++         };
++         out.push_back(ac);
++      } else {
++         log_line(fp, "[tu_perf] skip %-34s (grp=0x%02x cnt=%3u): errno=%d (%s)",
++                  specs[i].name, specs[i].groupid, specs[i].countable,
++                  errno, std::strerror(errno));
++      }
++   }
++}
++
++void
++release_counters(int fd, const std::vector<ActiveCounter> &counters)
++{
++   for (const auto &c : counters) {
++      struct kgsl_perfcounter_put req = {};
++      req.groupid = c.groupid;
++      req.countable = c.countable;
++      sampler_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_PUT, &req);
++   }
++}
++
++bool
++find_delta(const std::vector<ActiveCounter> &counters, const char *name,
++           bool use_session, uint64_t *val)
++{
++   for (const auto &c : counters) {
++      if (std::strcmp(c.name, name) == 0) {
++         *val = use_session ? c.session_total : c.window_total;
++         return true;
++      }
++   }
++   return false;
++}
++
++double
++safe_pct(uint64_t num, uint64_t den)
++{
++   return den > 0 ? (100.0 * static_cast<double>(num)) / static_cast<double>(den)
++                  : 0.0;
++}
++
++void
++emit_summary(FILE *fp, const char *tag, const char *mode_name,
++             double elapsed_s, double dt_s, size_t requested_count,
++             const std::vector<ActiveCounter> &counters, bool use_session)
++{
++   if (dt_s <= 0.0)
++      return;
++
++   log_line(fp,
++            "[tu_perf] === %s t=%.2fs dt=%.2fs mode=%s active=%zu/%zu ===",
++            tag, elapsed_s, dt_s, mode_name, counters.size(), requested_count);
++
++   uint64_t cp_always = 0, cp_busy = 0, sp_busy = 0, sp_alu = 0, sp_efu = 0;
++   uint64_t sp_tp_stall = 0, sp_uche_stall = 0, sp_rb_stall = 0, sp_hlsq_starve = 0;
++   uint64_t tp_busy = 0, tp_uche_stall = 0, tp_sp_starve = 0;
++   uint64_t tp_l1_req = 0, tp_l1_miss = 0, lrz_tot = 0, lrz_vis = 0;
++
++   bool has_cp_always = find_delta(counters, "CP_ALWAYS_COUNT", use_session, &cp_always);
++   bool has_cp_busy = find_delta(counters, "CP_BUSY_CYCLES", use_session, &cp_busy);
++   bool has_sp_busy = find_delta(counters, "SP_BUSY_CYCLES", use_session, &sp_busy);
++   bool has_sp_alu = find_delta(counters, "SP_ALU_WORKING_CYCLES", use_session, &sp_alu);
++   bool has_sp_efu = find_delta(counters, "SP_EFU_WORKING_CYCLES", use_session, &sp_efu);
++   bool has_sp_tp = find_delta(counters, "SP_STALL_CYCLES_TP", use_session, &sp_tp_stall);
++   bool has_sp_uche = find_delta(counters, "SP_STALL_CYCLES_UCHE", use_session, &sp_uche_stall);
++   bool has_sp_rb = find_delta(counters, "SP_STALL_CYCLES_RB", use_session, &sp_rb_stall);
++   bool has_sp_hlsq = find_delta(counters, "SP_STARVE_CYCLES_HLSQ", use_session, &sp_hlsq_starve);
++   bool has_tp_busy = find_delta(counters, "TP_BUSY_CYCLES", use_session, &tp_busy);
++   bool has_tp_uche = find_delta(counters, "TP_STALL_CYCLES_UCHE", use_session, &tp_uche_stall);
++   bool has_tp_starve = find_delta(counters, "TP_STARVE_CYCLES_SP", use_session, &tp_sp_starve);
++   bool has_tp_req = find_delta(counters, "TP_L1_CACHELINE_REQUESTS", use_session, &tp_l1_req);
++   bool has_tp_miss = find_delta(counters, "TP_L1_CACHELINE_MISSES", use_session, &tp_l1_miss);
++   bool has_lrz_tot = find_delta(counters, "LRZ_TOTAL_PIXEL", use_session, &lrz_tot);
++   bool has_lrz_vis = find_delta(counters, "LRZ_VISIBLE_PIXEL_AFTER_LRZ", use_session, &lrz_vis);
++
++   if (has_cp_always) {
++      double mhz = static_cast<double>(cp_always) / (dt_s * 1e6);
++      double cp_pct = has_cp_busy ? safe_pct(cp_busy, cp_always) : 0.0;
++      log_line(fp, "[tu_perf] ratios CP: clk=%.1f MHz cp_busy=%.1f%%", mhz, cp_pct);
++   }
++   if (has_sp_busy) {
++      log_line(fp,
++               "[tu_perf] ratios SP: alu=%.1f%% efu=%.1f%% stall_tp=%.1f%% "
++               "stall_uche=%.1f%% stall_rb=%.1f%% starve_hlsq=%.1f%%",
++               has_sp_alu ? safe_pct(sp_alu, sp_busy) : 0.0,
++               has_sp_efu ? safe_pct(sp_efu, sp_busy) : 0.0,
++               has_sp_tp ? safe_pct(sp_tp_stall, sp_busy) : 0.0,
++               has_sp_uche ? safe_pct(sp_uche_stall, sp_busy) : 0.0,
++               has_sp_rb ? safe_pct(sp_rb_stall, sp_busy) : 0.0,
++               has_sp_hlsq ? safe_pct(sp_hlsq_starve, sp_busy) : 0.0);
++   }
++   if (has_tp_busy) {
++      log_line(fp,
++               "[tu_perf] ratios TP: stall_uche=%.1f%% starve_sp=%.1f%% l1_miss=%.1f%%",
++               has_tp_uche ? safe_pct(tp_uche_stall, tp_busy) : 0.0,
++               has_tp_starve ? safe_pct(tp_sp_starve, tp_busy) : 0.0,
++               (has_tp_req && has_tp_miss) ? safe_pct(tp_l1_miss, tp_l1_req) : 0.0);
++   }
++   if (has_lrz_tot && has_lrz_vis && lrz_tot > 0) {
++      log_line(fp, "[tu_perf] ratios LRZ: visible=%.1f%%",
++               safe_pct(lrz_vis, lrz_tot));
++   }
++
++   for (const auto &c : counters) {
++      uint64_t val = use_session ? c.session_total : c.window_total;
++      double rate = static_cast<double>(val) / dt_s;
++      log_line(fp, "[tu_perf] %-34s = %14.1f /s (delta=%" PRIu64 ")",
++               c.name, rate, val);
++   }
++
++   if (fp)
++      std::fflush(fp);
++}
++
++int
++read_counters(int fd, std::vector<ActiveCounter> &counters,
++              std::vector<struct kgsl_perfcounter_read_group> &reads)
++{
++   for (size_t i = 0; i < counters.size(); ++i) {
++      reads[i].groupid = counters[i].groupid;
++      reads[i].countable = counters[i].countable;
++      reads[i].value = 0;
++   }
++
++   struct kgsl_perfcounter_read req = {};
++   req.reads = reads.data();
++   req.count = static_cast<unsigned int>(reads.size());
++   return sampler_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_READ, &req);
++}
++
++void *
++sampler_thread_main(void *raw_arg)
++{
++   ThreadStartArgs *args = static_cast<ThreadStartArgs *>(raw_arg);
++   int fd = args->kgsl_fd;
++   SamplerConfig cfg = args->cfg;
++   delete args;
++
++   const char *mode_name =
++      (cfg.mode == SamplerMode::DeepTp) ? "tp" : "triage";
++
++   FILE *fp = std::fopen(cfg.file_path.c_str(), "w");
++   if (!fp) {
++      mesa_logi("[tu_perf] failed to open %s: errno=%d (%s); logging to logcat only",
++                cfg.file_path.c_str(), errno, std::strerror(errno));
++   }
++
++   log_line(fp, "[tu_perf] start mode=%s period_ms=%d file=%s",
++            mode_name, cfg.period_ms, cfg.file_path.c_str());
++   log_group_limits(fd, fp);
++
++   std::vector<ActiveCounter> counters;
++   size_t requested_count = 0;
++   reserve_counters(fd, cfg.mode, fp, counters, &requested_count);
++   if (counters.empty()) {
++      log_line(fp, "[tu_perf] no hardware counters could be reserved; stopping.");
++      if (fp) {
++         std::fflush(fp);
++         std::fclose(fp);
++      }
++      close(fd);
++      return nullptr;
++   }
++
++   log_line(fp, "[tu_perf] reserved %zu/%zu counters", counters.size(), requested_count);
++   if (fp)
++      std::fflush(fp);
++
++   std::vector<struct kgsl_perfcounter_read_group> reads(counters.size());
++   bool have_baseline = false;
++   uint64_t session_start_ns = 0;
++   uint64_t window_start_ns = 0;
++   uint64_t last_ns = 0;
++   int consecutive_errors = 0;
++
++   while (!g_state.stop_requested.load(std::memory_order_acquire)) {
++      if (read_counters(fd, counters, reads) == 0) {
++         consecutive_errors = 0;
++         uint64_t now_ns = monotonic_ns();
++         if (!have_baseline) {
++            for (size_t i = 0; i < counters.size(); ++i)
++               counters[i].prev_value = static_cast<uint64_t>(reads[i].value);
++            session_start_ns = now_ns;
++            window_start_ns = now_ns;
++            last_ns = now_ns;
++            have_baseline = true;
++         } else {
++            for (size_t i = 0; i < counters.size(); ++i) {
++               uint64_t cur = static_cast<uint64_t>(reads[i].value);
++               uint64_t delta = (cur >= counters[i].prev_value)
++                                   ? (cur - counters[i].prev_value)
++                                   : 0ULL;
++               counters[i].prev_value = cur;
++               counters[i].window_total += delta;
++               counters[i].session_total += delta;
++            }
++            last_ns = now_ns;
++
++            uint64_t win_ns = now_ns - window_start_ns;
++            if (win_ns >= kWindowNs) {
++               double elapsed_s = static_cast<double>(now_ns - session_start_ns) / 1e9;
++               double dt_s = static_cast<double>(win_ns) / 1e9;
++               emit_summary(fp, "WINDOW", mode_name, elapsed_s, dt_s,
++                            requested_count, counters, false);
++               for (auto &c : counters)
++                  c.window_total = 0;
++               window_start_ns = now_ns;
++            }
++         }
++      } else {
++         int err = errno;
++         if (err == EPERM) {
++            log_line(fp,
++                     "[tu_perf] EPERM on IOCTL_KGSL_PERFCOUNTER_READ; "
++                     "run 'echo 1 > /sys/class/kgsl/kgsl-3d0/perfcounter' via adb shell.");
++            break;
++         }
++         consecutive_errors++;
++         log_line(fp, "[tu_perf] read failed (%d): errno=%d (%s)",
++                  consecutive_errors, err, std::strerror(err));
++         if (consecutive_errors >= 5)
++            break;
++      }
++
++      sleep_interruptible_ms(cfg.period_ms);
++   }
++
++   if (have_baseline && last_ns > session_start_ns) {
++      double total_s = static_cast<double>(last_ns - session_start_ns) / 1e9;
++      emit_summary(fp, "FINAL", mode_name, total_s, total_s,
++                   requested_count, counters, true);
++   }
++
++   release_counters(fd, counters);
++   if (fp) {
++      std::fflush(fp);
++      std::fclose(fp);
++   }
++   close(fd);
++   return nullptr;
++}
++
++} /* namespace */
++
++extern "C" void
++tu_perf_sampler_start(int kgsl_fd)
++{
++   if (kgsl_fd < 0)
++      return;
++
++   SamplerConfig cfg = read_env_config();
++   if (cfg.mode == SamplerMode::Disabled)
++      return;
++
++   std::lock_guard<std::mutex> guard(g_state.lock);
++   if (g_state.ref_count > 0 && g_state.thread_running) {
++      g_state.ref_count++;
++      return;
++   }
++
++   int dup_fd = dup(kgsl_fd);
++   if (dup_fd < 0) {
++      mesa_logi("[tu_perf] dup(kgsl_fd) failed: errno=%d (%s)",
++                errno, std::strerror(errno));
++      return;
++   }
++
++   ThreadStartArgs *args = new (std::nothrow) ThreadStartArgs{dup_fd, cfg};
++   if (!args) {
++      close(dup_fd);
++      return;
++   }
++
++   g_state.stop_requested.store(false, std::memory_order_release);
++   int rc = pthread_create(&g_state.thread, nullptr, sampler_thread_main, args);
++   if (rc != 0) {
++      mesa_logi("[tu_perf] pthread_create failed: %d (%s)", rc, std::strerror(rc));
++      delete args;
++      close(dup_fd);
++      return;
++   }
++
++   g_state.thread_running = true;
++   g_state.ref_count = 1;
++}
++
++extern "C" void
++tu_perf_sampler_stop(void)
++{
++   pthread_t th{};
++   bool should_join = false;
++
++   {
++      std::lock_guard<std::mutex> guard(g_state.lock);
++      if (g_state.ref_count <= 0)
++         return;
++      g_state.ref_count--;
++      if (g_state.ref_count == 0 && g_state.thread_running) {
++         g_state.stop_requested.store(true, std::memory_order_release);
++         th = g_state.thread;
++         g_state.thread_running = false;
++         should_join = true;
++      }
++   }
++
++   if (should_join)
++      pthread_join(th, nullptr);
++}
+diff --git a/src/freedreno/vulkan/tu_perf_sampler.h b/src/freedreno/vulkan/tu_perf_sampler.h
+new file mode 100644
+index 0000000..8631bf2
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_perf_sampler.h
+@@ -0,0 +1,28 @@
++/*
++ * Copyright © 2026 turnip-a740-xendroid contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef TU_PERF_SAMPLER_H
++#define TU_PERF_SAMPLER_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * Start the optional background KGSL hardware counter sampler if
++ * TU_PERF_SAMPLER is enabled ("1" for triage set, "tp" for deep TP set).
++ */
++void tu_perf_sampler_start(int kgsl_fd);
++
++/**
++ * Stop the background KGSL hardware counter sampler and release counters.
++ */
++void tu_perf_sampler_stop(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* TU_PERF_SAMPLER_H */
